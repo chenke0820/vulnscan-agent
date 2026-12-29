@@ -1,632 +1,366 @@
-/* =========================================================
-   VulnScan Console — 前端交互
-   注意：所有接口数据均通过 textContent 写入 DOM，避免 XSS。
-   ========================================================= */
+#!/usr/bin/env node
+/* VulnScan Console 前端逻辑
+ * v1.1.0：修复 P1-2 统计口径、P2-3 失败结果污染、P2-4 四路合并报告。
+ * 所有扫描结果使用 textContent 渲染，不拼接 innerHTML。
+ */
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const SEVERITY = ["critical", "high", "medium", "low", "info"];
+  const LABEL = { critical: "严重", high: "高危", medium: "中危", low: "低危", info: "提示" };
+  const COLOR = { critical: "#f43f5e", high: "#fb923c", medium: "#facc15", low: "#38bdf8", info: "#94a3b8" };
+  const ACTION_PATH = { scan: "/api/scan", sqli: "/api/sqli", xss: "/api/xss", probe: "/api/probe" };
+  const ACTION_NAME = { scan: "综合扫描", sqli: "SQL 注入", xss: "反射型 XSS", probe: "HTTP 基线", all: "全部探测" };
 
-const $ = (selector, root = document) => root.querySelector(selector);
+  // 只在请求成功后一次性更新 target / data / findings / raw，失败时清空（P2-3）
+  const state = { target: "", action: "", data: null, findings: [], raw: null, busy: false };
+  let toastTimer = null;
 
-const SEVERITY = {
-  critical: { label: "严重", order: 0 },
-  high: { label: "高危", order: 1 },
-  medium: { label: "中危", order: 2 },
-  low: { label: "低危", order: 3 },
-  info: { label: "提示", order: 4 },
-};
-
-const ACTIONS = {
-  scan: { label: "综合扫描", title: "Web 安全扫描报告" },
-  sqli: { label: "SQL 注入检测", title: "SQL 注入检测报告" },
-  xss: { label: "反射型 XSS 检测", title: "反射型 XSS 检测报告" },
-  probe: { label: "HTTP 基线探测", title: "HTTP 基线探测报告" },
-};
-
-const state = {
-  target: "",
-  action: null,
-  data: null,
-  findings: [],
-  busy: false,
-};
-
-/* ---------- DOM 辅助 ---------- */
-
-function h(tag, attrs = {}, children = []) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key === "class") node.className = value;
-    else if (key === "text") node.textContent = value;
-    else if (key === "html") node.innerHTML = value; // 仅用于静态图标
-    else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
-    else node.setAttribute(key, value);
-  }
-  for (const child of [].concat(children)) {
-    if (child === null || child === undefined) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
-}
-
-function icon(pathMarkup) {
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${pathMarkup}</svg>`;
-}
-
-const CHEVRON = icon('<path d="M6 9l6 6 6-6"/>');
-const DOWNLOAD = icon('<path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/>');
-
-/* ---------- 通用工具 ---------- */
-
-function toast(message, type = "") {
-  const el = $("#toast");
-  el.textContent = message;
-  el.className = `toast ${type}`.trim();
-  el.hidden = false;
-  clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => { el.hidden = true; }, 4200);
-}
-
-function fmtBytes(size) {
-  if (!Number.isFinite(size)) return "—";
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 / 1024).toFixed(2)} MB`;
-}
-
-function fmtTime(iso) {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString("zh-CN", { hour12: false });
-}
-
-function hostOf(url) {
-  try { return new URL(url).host; } catch { return url || "目标站点"; }
-}
-
-function sortedFindings(findings) {
-  return [...findings].sort(
-    (a, b) => (SEVERITY[a.severity]?.order ?? 9) - (SEVERITY[b.severity]?.order ?? 9),
-  );
-}
-
-async function api(path, options = {}) {
-  const response = await fetch(path, options);
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new Error(`接口返回异常（HTTP ${response.status}）`);
-  }
-  if (!response.ok || payload.ok === false) {
-    throw new Error(payload.error || `请求失败（HTTP ${response.status}）`);
-  }
-  return payload.ok === true ? payload.data ?? payload : payload;
-}
-
-/* ---------- 状态切换 ---------- */
-
-function setBusy(busy) {
-  state.busy = busy;
-  $("#scanBtn").classList.toggle("loading", busy);
-  $("#scanBtn").disabled = busy;
-  document.querySelectorAll(".action").forEach((btn) => { btn.disabled = busy; });
-  if (busy) {
-    $("#emptyState").hidden = true;
-    $("#resultView").hidden = true;
-    $("#loadingState").hidden = false;
-  } else {
-    $("#loadingState").hidden = true;
-  }
-}
-
-function validateTarget(value) {
-  const text = value.trim();
-  if (!text) throw new Error("请先填写目标地址");
-  let url;
-  try {
-    url = new URL(text);
-  } catch {
-    throw new Error("地址格式不正确，需要包含 http:// 或 https://");
-  }
-  if (!["http:", "https:"].includes(url.protocol)) throw new Error("只支持 http/https 目标");
-  return url.href;
-}
-
-/* ---------- 扫描 ---------- */
-
-async function runAction(action) {
-  if (state.busy) return;
-  const button = document.querySelector(`.action[data-action="${action}"]`);
-  let target;
-  try {
-    target = validateTarget($("#targetInput").value);
-  } catch (error) {
-    toast(error.message, "error");
-    $("#targetInput").focus();
-    return;
+  function toast(message, isError = false) {
+    const el = $("toast");
+    el.textContent = message;
+    el.classList.toggle("error", isError);
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
   }
 
-  state.target = target;
-  localStorage.setItem("vulnscan.target", target);
-  setBusy(true);
+  function setBusy(busy, label = "处理中") {
+    state.busy = busy;
+    $("scanBtn").classList.toggle("loading", busy);
+    $("reportBtn").classList.toggle("loading", busy);
+    $("scanBtn").querySelector(".btn-label").textContent = busy ? label : "开始扫描";
+    $("scanBtn").disabled = busy;
+    $("reportBtn").disabled = busy || !state.findings.length;
+    document.querySelectorAll(".action").forEach((btn) => { btn.disabled = busy; });
+  }
 
-  const endpoint = { scan: "/api/scan", sqli: "/api/sqli", xss: "/api/xss", probe: "/api/probe" }[action];
-  try {
-    const data = await api(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: target }),
+  function clearResult() {
+    state.target = "";
+    state.action = "";
+    state.data = null;
+    state.findings = [];
+    state.raw = null;
+    $("reportBtn").disabled = true;
+    $("resultView").hidden = true;
+    $("loadingState").hidden = true;
+    $("emptyState").hidden = false;
+    $("rawJson").hidden = true;
+    $("rawToggle").setAttribute("aria-expanded", "false");
+    $("reportResult").hidden = true;
+  }
+
+  async function api(path, options = {}) {
+    const res = await fetch(path, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...(options.headers ?? {}) },
     });
-    renderResult(action, data);
-    toast(`${ACTIONS[action].label}完成：${data.summary || "已返回结果"}`, "success");
-  } catch (error) {
-    toast(error.message, "error");
-    if (state.data === null) $("#emptyState").hidden = false;
-    else $("#resultView").hidden = false;
-  } finally {
-    setBusy(false);
-    if (action === "scan") button?.blur();
-  }
-}
-
-/* ---------- 渲染：统计 ---------- */
-
-function stat(label, value, tone = "") {
-  return h("div", { class: "stat" }, [
-    h("span", { class: "stat-label", text: label }),
-    h("span", { class: `stat-value ${tone}`.trim(), text: String(value) }),
-  ]);
-}
-
-function countSeverity(findings) {
-  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
-  for (const item of findings) {
-    if (counts[item.severity] !== undefined) counts[item.severity] += 1;
-    else counts.info += 1;
-  }
-  return counts;
-}
-
-function renderStats(action, data) {
-  const row = $("#statsRow");
-  row.replaceChildren();
-  const findings = data.findings || [];
-  const counts = countSeverity(findings);
-
-  if (action === "scan") {
-    row.append(
-      stat("HTTP 状态", data.status ?? "—", data.status >= 400 ? "bad" : "good"),
-      stat("响应长度", fmtBytes(data.length)),
-      stat("缺失安全头", (data.missingSecurityHeaders || []).length, "warn"),
-      stat("暴露路径", (data.exposedPaths || []).filter((item) => item.status === 200).length, "warn"),
-      stat("发现问题", findings.length, findings.length ? "bad" : "good"),
-    );
-  } else if (action === "probe") {
-    row.append(
-      stat("HTTP 状态", data.status ?? "—", data.status >= 400 ? "bad" : "good"),
-      stat("响应长度", fmtBytes(data.length)),
-      stat("响应头数量", Object.keys(data.headers || {}).length),
-      stat("页面标题", data.title || "—"),
-    );
-  } else if (action === "sqli") {
-    row.append(
-      stat("注入参数", data.param ?? "—", "accent"),
-      stat("基线长度", fmtBytes(data.baselineLength)),
-      stat(
-        "布尔差值",
-        `${data.booleanProbe?.difference ?? 0} / 阈值 ${data.booleanProbe?.threshold ?? 0}`,
-        data.vulnerable ? "bad" : "",
-      ),
-      stat("判定", data.vulnerable ? "存在注入" : "未发现", data.vulnerable ? "bad" : "good"),
-      stat("问题数", counts.critical + counts.high, "bad"),
-    );
-  } else if (action === "xss") {
-    row.append(
-      stat("注入参数", data.param ?? "—", "accent"),
-      stat("HTTP 状态", data.status ?? "—"),
-      stat("载荷回显", data.reflected ? "已反射" : "未反射", data.reflected ? "bad" : "good"),
-      stat("判定", data.reflected ? "存在 XSS" : "未发现", data.reflected ? "bad" : "good"),
-    );
-  }
-  row.hidden = false;
-}
-
-/* ---------- 渲染：严重性 ---------- */
-
-function renderSeverity(findings) {
-  const counts = countSeverity(findings);
-  const total = findings.length;
-  const bar = $("#severityBar");
-  const legend = $("#severityLegend");
-  bar.replaceChildren();
-  legend.replaceChildren();
-
-  const order = ["critical", "high", "medium", "low", "info"];
-  for (const key of order) {
-    if (!counts[key]) continue;
-    bar.append(
-      h("span", {
-        class: key,
-        style: `width:${(counts[key] / total) * 100}%`,
-        title: `${SEVERITY[key].label} ${counts[key]}`,
-      }),
-    );
-  }
-  if (total === 0) bar.append(h("span", { class: "info", style: "width:100%" }));
-
-  for (const key of order) {
-    legend.append(
-      h("span", { class: "sv-pill" }, [
-        h("i", { class: `sev ${key}` }),
-        h("span", { text: SEVERITY[key].label }),
-        h("b", { text: String(counts[key]) }),
-      ]),
-    );
-  }
-  $("#severityTotal").textContent = total ? `共 ${total} 项` : "暂无问题";
-}
-
-/* ---------- 渲染：问题清单 ---------- */
-
-function renderFindings(findings) {
-  const list = $("#findingsList");
-  list.replaceChildren();
-  $("#findingCount").textContent = findings.length ? `${findings.length} 项` : "";
-
-  if (findings.length === 0) {
-    list.append(h("div", { class: "empty-note", text: "本次探测未发现问题，建议结合人工测试复核。" }));
-    return;
+    let payload;
+    try { payload = await res.json(); } catch { throw new Error(`服务返回非 JSON（HTTP ${res.status}）`); }
+    if (!res.ok || payload.ok === false) throw new Error(payload.error || `请求失败（HTTP ${res.status}）`);
+    return payload.data ?? payload;
   }
 
-  sortedFindings(findings).forEach((item, index) => {
-    const severity = SEVERITY[item.severity] ? item.severity : "info";
-    const body = h("div", { class: "finding-body" });
-    if (item.detail) {
-      body.append(h("h5", { text: "详情" }), h("p", { text: item.detail }));
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  }
+
+  function renderStats(data, action) {
+    const row = $("statsRow");
+    row.replaceChildren();
+    const scan = data.mode === "all" ? data.scan : action === "scan" ? data : null;
+    const pairs = [
+      ["扫描目标", state.target, "cyan", true],
+      ["探测模式", data.mode === "all" ? "四路合并" : ACTION_NAME[action], "cyan", false],
+      ["HTTP 状态", scan ? `HTTP ${scan.status}` : (data.status ? `HTTP ${data.status}` : "—"), "", false],
+      ["问题总数", state.findings.length, state.findings.some((f) => f.severity === "critical") ? "critical" : "high", false],
+    ];
+    if (scan) {
+      const highPaths = (scan.exposedPaths || []).filter((p) => p.status === 200 && p.severity === "high").length;
+      pairs.push(["暴露敏感路径", highPaths, highPaths > 0 ? "high" : "", false]);
+      pairs.push(["抑制软 404", scan.soft404Count ?? 0, "info", false]);
+      pairs.push(["缺失安全头", (scan.missingSecurityHeaders || []).length, "medium", false]);
+      pairs.push(["重定向未计暴露", scan.redirectCount ?? 0, "info", false]);
+    } else if (data.booleanProbe) {
+      pairs.push(["布尔长度差", `${data.booleanProbe.difference} / 阈值 ${data.booleanProbe.threshold}`, data.booleanProbe.stable ? "critical" : "", false]);
+    } else if (data.context) {
+      pairs.push(["回显上下文", data.context, data.executable ? "high" : "info", false]);
     }
-    if (item.evidence) {
-      body.append(h("h5", { text: "证据" }), h("pre", { class: "code", text: item.evidence }));
+    for (const [k, v, cls, small] of pairs) {
+      const box = el("div", "stat");
+      box.append(el("span", "k", k));
+      box.append(el("span", `v ${cls}${small ? " small" : ""}`, v));
+      row.append(box);
     }
-    if (item.suggestion) {
-      body.append(h("h5", { text: "修复建议" }), h("p", { text: item.suggestion }));
+  }
+
+  function renderSeverity() {
+    const counts = Object.fromEntries(SEVERITY.map((s) => [s, 0]));
+    for (const f of state.findings) counts[SEVERITY.includes(f.severity) ? f.severity : "info"]++;
+    $("severityTotal").textContent = `共 ${state.findings.length} 项`;
+    const bar = $("severityBar");
+    const legend = $("severityLegend");
+    bar.replaceChildren(); legend.replaceChildren();
+    for (const s of SEVERITY) {
+      if (counts[s] > 0) {
+        const seg = el("span");
+        seg.style.width = `${(counts[s] / state.findings.length) * 100}%`;
+        seg.style.background = COLOR[s];
+        bar.append(seg);
+      }
+      const item = el("span");
+      const dot = el("i"); dot.style.background = COLOR[s];
+      item.append(dot, document.createTextNode(`${LABEL[s]} ${counts[s]}`));
+      legend.append(item);
     }
-
-    const toggle = h("button", {
-      class: "finding-toggle",
-      type: "button",
-      "aria-expanded": index === 0 ? "true" : "false",
-    }, [
-      h("span", { class: `badge ${severity}`, text: SEVERITY[severity].label }),
-      h("span", { class: "finding-title" }, [
-        h("strong", { text: item.title }),
-        h("small", { text: item.detail || "" }),
-      ]),
-      h("span", { class: "chevron", html: CHEVRON }),
-    ]);
-
-    const card = h("article", { class: `finding${index === 0 ? " open" : ""}`, "data-sev": severity }, [
-      toggle,
-      body,
-    ]);
-    toggle.addEventListener("click", () => {
-      const open = card.classList.toggle("open");
-      toggle.setAttribute("aria-expanded", String(open));
-    });
-    list.append(card);
-  });
-}
-
-/* ---------- 渲染：额外信息 ---------- */
-
-function table(headers, rows) {
-  const thead = h("thead", {}, h("tr", {}, headers.map((title) => h("th", { text: title }))));
-  const tbody = h("tbody", {}, rows.length
-    ? rows.map((cells) => h("tr", {}, cells.map((cell) => (cell instanceof Node ? h("td", {}, cell) : h("td", { text: String(cell ?? "—") })))))
-    : [h("tr", {}, h("td", { colspan: String(headers.length), class: "muted", text: "无记录" }))]);
-  return h("table", { class: "data-table" }, [thead, tbody]);
-}
-
-function renderExtra(action, data) {
-  const panel = $("#extraPanel");
-  const title = $("#extraTitle");
-  const body = $("#extraBody");
-  body.replaceChildren();
-  let hasContent = false;
-
-  if (action === "probe") {
-    title.textContent = "响应头";
-    const rows = Object.entries(data.headers || {}).map(([name, value]) => [name, value]);
-    body.append(table(["名称", "值"], rows));
-    hasContent = rows.length > 0;
-  } else if (action === "scan") {
-    title.textContent = "详细结果";
-    const missing = data.missingSecurityHeaders || [];
-    const paths = data.exposedPaths || [];
-    const cookies = data.cookieIssues || [];
-
-    if (missing.length) {
-      hasContent = true;
-      body.append(
-        h("h4", { class: "section-title", text: "缺失的安全响应头" }),
-        table(["响应头", "说明"], missing.map((item) => [item.header, item.detail])),
-      );
-    }
-    if (paths.length) {
-      hasContent = true;
-      body.append(
-        h("h4", { class: "section-title", text: "敏感路径探测" }),
-        table(["路径", "状态", "结论"], paths.map((item) => [
-          h("span", { class: "mono", text: item.path }),
-          String(item.status),
-          item.status === 403
-            ? h("span", { class: "pill protected", text: "禁止访问" })
-            : item.note
-              ? h("span", { class: "pill neutral", text: item.note })
-              : h("span", { class: "pill ok", text: "可直接访问" }),
-        ])),
-      );
-    }
-    if (cookies.length) {
-      hasContent = true;
-      body.append(
-        h("h4", { class: "section-title", text: "Cookie 属性" }),
-        table(["Cookie", "问题"], cookies.map((item) => [item.cookie, item.issues.join("、")])),
-      );
-    }
-  } else if (action === "sqli") {
-    title.textContent = "载荷测试明细";
-    const rows = (data.results || []).map((item) => [
-      item.payload,
-      String(item.status),
-      String(item.length),
-      item.errorSignature || "—",
-    ]);
-    body.append(
-      table(["载荷", "状态码", "响应长度", "报错特征"], rows),
-      h("p", { class: "muted", text: `布尔探测：and 1=1 长度 ${data.booleanProbe?.trueLength ?? "—"}，and 1=2 长度 ${data.booleanProbe?.falseLength ?? "—"}，阈值 ${data.booleanProbe?.threshold ?? "—"}` }),
-    );
-    hasContent = rows.length > 0;
-  } else if (action === "xss") {
-    title.textContent = "载荷信息";
-    body.append(
-      table(["项目", "内容"], [
-        ["载荷", data.payload],
-        ["是否反射", data.reflected ? "是" : "否"],
-        ["标记出现", data.markerPresent ? "是" : "否"],
-      ]),
-    );
-    hasContent = true;
   }
 
-  panel.hidden = !hasContent;
-}
-
-/* ---------- 渲染：结果总装 ---------- */
-
-function renderResult(action, data) {
-  state.action = action;
-  state.data = data;
-  state.findings = data.findings || [];
-
-  $("#emptyState").hidden = true;
-  $("#resultView").hidden = false;
-
-  const probesOnly = action === "probe";
-  $("#severityPanel").hidden = probesOnly;
-  $(".findings-panel").hidden = probesOnly;
-
-  renderStats(action, data);
-  renderSeverity(state.findings);
-  renderFindings(state.findings);
-  renderExtra(action, data);
-
-  $("#rawJson").textContent = JSON.stringify(data, null, 2);
-  $("#rawJson").hidden = true;
-  $("#rawToggle").setAttribute("aria-expanded", "false");
-
-  fillReportForm(action, data);
-
-  if (window.innerWidth < 1120) {
-    $("#resultView").scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-}
-
-function fillReportForm(action, data) {
-  const host = hostOf(state.target || data.target || data.url);
-  $("#reportTitle").value = `${host} ${ACTIONS[action].title}`;
-  const findings = data.findings || [];
-  const counts = countSeverity(findings);
-  const parts = data.summary ? [data.summary] : [];
-  if (findings.length) {
-    const detail = Object.entries(counts)
-      .filter(([, value]) => value > 0)
-      .map(([key, value]) => `${SEVERITY[key].label} ${value} 项`)
-      .join("、");
-    parts.push(`本次共发现 ${findings.length} 个问题（${detail}），建议按严重性从高到低修复。`);
-  }
-  $("#reportSummary").value = parts.length ? `${parts.join("。")}。` : "";
-}
-
-/* ---------- 报告 ---------- */
-
-async function generateReport() {
-  if (!state.data || !state.action) {
-    toast("请先执行一次扫描，再生成报告", "error");
-    return;
-  }
-  const title = $("#reportTitle").value.trim();
-  if (!title) {
-    toast("请填写报告标题", "error");
-    return;
-  }
-  const format = $("#reportFormat").value;
-  const button = $("#reportBtn");
-  button.classList.add("loading");
-  button.disabled = true;
-
-  const findings = state.findings.map((item) => ({
-    severity: item.severity,
-    name: item.title,
-    evidence: [item.detail, item.evidence].filter(Boolean).join(" — "),
-    suggestion: item.suggestion,
-  }));
-
-  try {
-    const result = await api("/api/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        target: state.target,
-        summary: $("#reportSummary").value.trim(),
-        findings,
-        format,
-      }),
-    });
-    const box = $("#reportResult");
-    box.replaceChildren();
-    box.hidden = false;
-    box.append(
-      h("div", { text: `已生成：${result.fileName}（${fmtBytes(result.size)}）` }),
-      h("a", {
-        href: `/api/reports/${encodeURIComponent(result.fileName)}?download=1`,
-        text: "下载报告",
-      }),
-    );
-    toast("报告已生成", "success");
-    await refreshReports();
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.classList.remove("loading");
-    button.disabled = false;
-  }
-}
-
-async function refreshReports() {
-  const list = $("#reportList");
-  try {
-    const data = await api("/api/reports");
+  function renderFindings() {
+    const list = $("findingsList");
     list.replaceChildren();
-    if (!data.files?.length) {
-      list.append(h("li", { class: "report-empty", text: "暂无报告" }));
+    $("findingCount").textContent = `${state.findings.length} 项`;
+    if (state.findings.length === 0) {
+      list.append(el("p", "muted", "未检出问题。自动化探测无法替代人工复核，请结合业务场景确认。"));
       return;
     }
-    for (const file of data.files) {
-      const preview = h("button", { class: "report-main", type: "button" }, [
-        h("span", { class: "report-name", text: file.name }),
-        h("span", { class: "report-meta", text: `${fmtBytes(file.size)} · ${fmtTime(file.modified)}` }),
-      ]);
-      preview.addEventListener("click", () => previewReport(file.name));
-      list.append(
-        h("li", { class: "report-item" }, [
-          preview,
-          h("a", {
-            class: "dl",
-            href: `/api/reports/${encodeURIComponent(file.name)}?download=1`,
-            title: "下载",
-            html: DOWNLOAD,
-          }),
-        ]),
+    for (const f of state.findings) {
+      const sev = SEVERITY.includes(f.severity) ? f.severity : "info";
+      const details = el("details", "finding");
+      const summary = el("summary");
+      summary.append(
+        el("span", `badge ${sev}`, LABEL[sev]),
+        el("span", "finding-title", f.title),
+        el("span", "finding-idx", `#${f.index}`)
       );
+      const body = el("div", "finding-body");
+      if (f.detail) {
+        const r = el("div", "row");
+        r.append(el("span", "label", "详情"), el("div", "", f.detail));
+        body.append(r);
+      }
+      if (f.evidence) {
+        const r = el("div", "row");
+        r.append(el("span", "label", "证据"), el("code", "evidence", f.evidence));
+        body.append(r);
+      }
+      if (f.suggestion) {
+        const r = el("div", "row");
+        r.append(el("span", "label", "修复建议"), el("div", "suggestion", f.suggestion));
+        body.append(r);
+      }
+      details.append(summary, body);
+      list.append(details);
     }
-  } catch (error) {
-    list.replaceChildren(h("li", { class: "report-empty", text: error.message }));
   }
-}
 
-async function previewReport(name) {
-  const box = $("#reportPreview");
-  try {
-    const data = await api(`/api/reports/${encodeURIComponent(name)}`);
-    $("#previewName").textContent = data.name;
-    $("#previewBody").textContent = data.content;
-    box.hidden = false;
-    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  } catch (error) {
-    toast(error.message, "error");
+  function renderExtra(data, action) {
+    const panel = $("extraPanel");
+    const body = $("extraBody");
+    body.replaceChildren();
+    const rows = [];
+    if (data.mode === "all") {
+      rows.push(["综合摘要", data.scan?.summary ?? "—"]);
+      rows.push(["SQLi 摘要", data.sqli?.summary ?? "（URL 无参数，已跳过）"]);
+      rows.push(["XSS 摘要", data.xss?.summary ?? "（URL 无参数，已跳过）"]);
+      rows.push(["基线字节数", data.probe?.length ?? "—"]);
+    } else if (action === "scan") {
+      rows.push(["最终地址", data.finalUrl]);
+      rows.push(["页面标题", data.title ?? "—"]);
+      rows.push(["缺失安全头", (data.missingSecurityHeaders || []).map((x) => x.header).join(", ") || "无"]);
+      rows.push(["敏感路径明细", (data.exposedPaths || []).map((p) =>
+        `${p.path} [${p.status}${p.soft404 ? " 软404" : ""}${p.note ? " " + p.note : ""}]`).join(" · ") || "无"]);
+    } else if (action === "probe") {
+      rows.push(["响应头", Object.entries(data.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n")]);
+    } else if (action === "sqli") {
+      rows.push(["参数", data.param]);
+      rows.push(["基线漂移", `${data.baselineDrift ?? 0}（阈值 ${data.booleanProbe?.threshold ?? 0}）`]);
+      rows.push(["载荷响应", (data.results || []).map((r) => `${r.payload} → ${r.status} / ${r.length}`).join("\n")]);
+    } else if (action === "xss") {
+      rows.push(["参数", data.param]);
+      rows.push(["上下文", `${data.context}（${data.executable ? "可执行" : "非可执行"}）`]);
+      rows.push(["载荷", data.payload]);
+    }
+    if (rows.length === 0) { panel.hidden = true; return; }
+    $("extraTitle").textContent = action === "all" ? "四路探测摘要" : "补充信息";
+    const table = el("table", "extra-table");
+    for (const [k, v] of rows) {
+      const tr = document.createElement("tr");
+      tr.append(el("th", "", k));
+      const td = el("td");
+      if (String(v).includes("\n")) td.append(el("code", "", v));
+      else td.textContent = String(v);
+      tr.append(td);
+      table.append(tr);
+    }
+    body.append(table);
+    panel.hidden = false;
   }
-}
 
-/* ---------- 复制摘要 ---------- */
-
-async function copySummary() {
-  if (!state.data) {
-    toast("暂无可复制的扫描结果", "error");
-    return;
+  function renderResult() {
+    $("emptyState").hidden = true;
+    $("loadingState").hidden = true;
+    $("resultView").hidden = false;
+    renderStats(state.data, state.action);
+    renderSeverity();
+    renderFindings();
+    renderExtra(state.data, state.action);
+    $("rawJson").textContent = JSON.stringify(state.raw, null, 2);
+    $("reportBtn").disabled = state.findings.length === 0;
+    if (!$("reportTitle").value.trim()) $("reportTitle").value = `${state.target} 漏洞扫描报告`;
+    if (!$("reportSummary").value.trim()) $("reportSummary").value = state.data.mode === "all"
+      ? state.data.scan?.summary || "综合扫描、SQL 注入、反射型 XSS 与 HTTP 基线四路探测合并结果。"
+      : state.data.summary || "由 VulnScan Console 自动探测生成。";
   }
-  const counts = countSeverity(state.findings);
-  const lines = [
-    `VulnScan 扫描摘要`,
-    `目标：${state.target}`,
-    `类型：${ACTIONS[state.action].label}`,
-    state.data.summary ? `结论：${state.data.summary}` : "",
-    `问题：${state.findings.length} 项（${Object.entries(counts).filter(([, v]) => v).map(([k, v]) => `${SEVERITY[k].label} ${v}`).join("、") || "无"}）`,
-    "",
-    ...sortedFindings(state.findings).map((item, i) => `${i + 1}. [${SEVERITY[item.severity]?.label || "提示"}] ${item.title}${item.detail ? ` — ${item.detail}` : ""}`),
-  ].filter((line) => line !== "");
 
-  const text = lines.join("\n");
-  try {
-    await navigator.clipboard.writeText(text);
-    toast("摘要已复制到剪贴板", "success");
-  } catch {
-    const area = h("textarea", { style: "position:fixed;opacity:0" });
-    area.value = text;
-    document.body.append(area);
-    area.select();
-    try { document.execCommand("copy"); toast("摘要已复制", "success"); }
-    catch { toast("复制失败，请手动选择文本", "error"); }
-    area.remove();
+  const needsParam = (url) => { try { return [...new URL(url).searchParams.keys()].length > 0; } catch { return false; } };
+
+  async function runAction(action) {
+    if (state.busy) return;
+    const target = $("targetInput").value.trim();
+    if (!target) { toast("请先输入扫描目标地址", true); $("targetInput").focus(); return; }
+    document.querySelectorAll(".action").forEach((b) => b.classList.toggle("active", b.dataset.action === action));
+    clearResult();
+    $("emptyState").hidden = true;
+    $("loadingState").hidden = true;
+    $("resultView").hidden = true;
+    setBusy(true, "正在扫描");
+
+    try {
+      if (action === "all") {
+        $("loadingState").hidden = false;
+        const hasParam = needsParam(target);
+        const scan = await api(ACTION_PATH.scan, { method: "POST", body: JSON.stringify({ url: target }) });
+        const sqli = hasParam ? await api(ACTION_PATH.sqli, { method: "POST", body: JSON.stringify({ url: target }) }) : null;
+        const xss = hasParam ? await api(ACTION_PATH.xss, { method: "POST", body: JSON.stringify({ url: target }) }) : null;
+        const probe = await api(ACTION_PATH.probe, { method: "POST", body: JSON.stringify({ url: target }) });
+        const allFindings = [scan, sqli, xss].filter(Boolean).flatMap((r) => r.findings || []);
+        allFindings.sort((a, b) => SEVERITY.indexOf(a.severity) - SEVERITY.indexOf(b.severity));
+        state.target = target;
+        state.action = "all";
+        state.data = {
+          mode: "all", target, scan, sqli, xss, probe,
+          findings: allFindings.map((f, i) => ({ ...f, index: i + 1 })),
+          summary: scan.summary,
+        };
+        state.findings = state.data.findings;
+        state.raw = { scan, sqli, xss, probe };
+      } else {
+        const data = await api(ACTION_PATH[action], { method: "POST", body: JSON.stringify({ url: target }) });
+        state.target = target;
+        state.action = action;
+        state.data = data;
+        state.findings = Array.isArray(data.findings) ? data.findings : [];
+        state.raw = data;
+      }
+      renderResult();
+      toast(`${ACTION_NAME[action]}完成，检出 ${state.findings.length} 项`);
+    } catch (error) {
+      // 失败时彻底清空结果，避免把新 target 与旧 findings 拼进报告
+      clearResult();
+      toast(`${ACTION_NAME[action]}失败：${error.message}`, true);
+    } finally {
+      setBusy(false);
+    }
   }
-}
 
-/* ---------- 健康检查 ---------- */
-
-async function checkHealth() {
-  const pill = $("#healthPill");
-  const text = $("#healthText");
-  try {
-    const data = await api("/api/health");
-    pill.classList.add("ok");
-    pill.classList.remove("bad");
-    text.textContent = "后端在线";
-    const version = document.querySelector(".version");
-    if (version) version.textContent = `v${data.version}`;
-  } catch {
-    pill.classList.add("bad");
-    pill.classList.remove("ok");
-    text.textContent = "后端离线";
+  async function generateReport() {
+    if (!state.findings.length || state.busy) { toast("请先完成一次成功扫描", true); return; }
+    setBusy(true, "生成中");
+    try {
+      const data = await api("/api/report", {
+        method: "POST",
+        body: JSON.stringify({
+          title: $("reportTitle").value.trim() || "VulnScan 漏洞扫描报告",
+          target: state.target,
+          summary: $("reportSummary").value.trim() || state.data.summary || "",
+          findings: state.findings,
+          format: $("reportFormat").value,
+        }),
+      });
+      const result = $("reportResult");
+      result.hidden = false;
+      result.replaceChildren();
+      result.append(document.createTextNode("已生成："));
+      const link = el("a", "", data.name);
+      link.href = `/api/reports/${encodeURIComponent(data.name)}?download=1`;
+      result.append(link, document.createTextNode(`（${data.size} 字节）`));
+      toast("报告已生成并写入报告目录");
+      await refreshReports();
+    } catch (error) {
+      toast(`生成报告失败：${error.message}`, true);
+    } finally {
+      setBusy(false);
+    }
   }
-}
 
-/* ---------- 事件绑定 ---------- */
+  async function refreshReports() {
+    try {
+      const list = await api("/api/reports");
+      const ul = $("reportList");
+      ul.replaceChildren();
+      const reports = list.reports || [];
+      if (reports.length === 0) {
+        ul.append(el("li", "empty-history", "暂无报告"));
+        return;
+      }
+      for (const item of reports) {
+        const li = document.createElement("li");
+        const name = el("span", "fname", item.name);
+        name.addEventListener("click", () => previewReport(item.name));
+        const dl = el("a", "dl", "下载");
+        dl.href = `/api/reports/${encodeURIComponent(item.name)}?download=1`;
+        li.append(name, el("span", "meta", `${(item.size / 1024).toFixed(1)} KB`), dl);
+        ul.append(li);
+      }
+    } catch (error) {
+      toast(`读取报告列表失败：${error.message}`, true);
+    }
+  }
 
-function init() {
-  const saved = localStorage.getItem("vulnscan.target");
-  if (saved) $("#targetInput").value = saved;
+  async function previewReport(name) {
+    try {
+      const data = await api(`/api/reports/${encodeURIComponent(name)}`);
+      $("reportPreview").hidden = false;
+      $("previewName").textContent = data.name;
+      $("previewBody").textContent = data.content + (data.truncated ? "\n…（内容已截断）" : "");
+    } catch (error) {
+      toast(`读取报告失败：${error.message}`, true);
+    }
+  }
 
-  $("#scanForm").addEventListener("submit", (event) => {
-    event.preventDefault();
-    runAction("scan");
+  async function checkHealth() {
+    try {
+      const info = await api("/api/health");
+      $("healthPill").classList.add("ok");
+      $("healthPill").classList.remove("bad");
+      $("healthText").textContent = `在线 · ${info.reportCount} 份报告`;
+    } catch {
+      $("healthPill").classList.add("bad");
+      $("healthText").textContent = "服务离线";
+    }
+  }
+
+  // 事件绑定
+  $("scanForm").addEventListener("submit", (e) => { e.preventDefault(); runAction("scan"); });
+  document.querySelectorAll(".action").forEach((btn) => btn.addEventListener("click", () => runAction(btn.dataset.action)));
+  $("reportBtn").addEventListener("click", generateReport);
+  $("refreshReports").addEventListener("click", refreshReports);
+  $("closePreview").addEventListener("click", () => { $("reportPreview").hidden = true; });
+  $("clearSessionBtn").addEventListener("click", () => { clearResult(); toast("已清空会话结果"); });
+  $("copyBtn").addEventListener("click", async () => {
+    if (!state.raw) return;
+    try { await navigator.clipboard.writeText(JSON.stringify(state.raw, null, 2)); toast("已复制原始 JSON"); }
+    catch { toast("浏览器未授权剪贴板，请直接展开原始 JSON 复制", true); }
   });
-
-  document.querySelectorAll(".action").forEach((button) => {
-    button.addEventListener("click", () => runAction(button.dataset.action));
-  });
-
-  $("#reportBtn").addEventListener("click", generateReport);
-  $("#refreshReports").addEventListener("click", refreshReports);
-  $("#copyBtn").addEventListener("click", copySummary);
-  $("#closePreview").addEventListener("click", () => { $("#reportPreview").hidden = true; });
-
-  $("#rawToggle").addEventListener("click", () => {
-    const raw = $("#rawJson");
-    const open = raw.hidden;
-    raw.hidden = !open;
-    $("#rawToggle").setAttribute("aria-expanded", String(open));
+  $("rawToggle").addEventListener("click", () => {
+    const pre = $("rawJson");
+    const expanded = $("rawToggle").getAttribute("aria-expanded") === "true";
+    pre.hidden = expanded;
+    $("rawToggle").setAttribute("aria-expanded", String(!expanded));
   });
 
   checkHealth();
   refreshReports();
-}
-
-init();
+})();

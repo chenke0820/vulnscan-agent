@@ -1,328 +1,185 @@
 #!/usr/bin/env node
 /**
- * 报告渲染：把扫描结果生成为 Markdown / 纯文本 / HTML 报告并落盘。
- * 所有文件都被限制在报告目录内，避免任意路径写入。
+ * 报告渲染与落盘：Markdown / 纯文本 / HTML 三种格式。
+ * v1.1.0：统一对目标可控字段做 HTML 转义；appendSection 不再自动新建文件。
  */
-
-import { mkdir, readFile, readdir, stat, writeFile, appendFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { SEVERITY_LABEL, SEVERITY_ORDER } from "./scanner.mjs";
+import { enrichFindings, SEVERITY_ORDER, SEVERITY_LABEL, ValidationError } from "./scanner.mjs";
 
 export const SEVERITY_COLOR = {
-  critical: "#b91c1c",
-  high: "#c2410c",
-  medium: "#a16207",
-  low: "#0369a1",
-  info: "#4b5563",
+  critical: "#f43f5e", high: "#fb923c", medium: "#facc15", low: "#38bdf8", info: "#94a3b8",
 };
 
-/** 把标题转成安全的文件名片段。 */
-export function slugify(title, maxLength = 50) {
-  return (
-    title
-      .replace(/[\\/:*?"<>|\s]+/g, "-")
-      .replace(/-{2,}/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, maxLength) || "report"
-  );
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-}
-
-/** 解析相对文件名，并保证结果落在报告目录内。 */
-export function resolveReportPath(reportDir, file) {
-  const root = path.resolve(reportDir);
-  const target = path.resolve(root, file);
-  if (!target.startsWith(root + path.sep) && target !== root) {
-    throw new Error(`文件必须位于报告目录 ${root} 内`);
-  }
-  return target;
-}
-
-function normalizeSeverity(value) {
-  const text = String(value ?? "info").toLowerCase();
-  if (value === "严重" || value === "critical") return "critical";
-  if (value === "高危" || value === "high") return "high";
-  if (value === "中危" || value === "medium") return "medium";
-  if (value === "低危" || value === "low") return "low";
-  return SEVERITY_ORDER.includes(text) ? text : "info";
-}
-
-export function normalizeFindings(findings = []) {
-  return findings
-    .map((item, index) => ({
-      index: index + 1,
-      severity: normalizeSeverity(item.severity),
-      name: String(item.name ?? item.title ?? "未命名问题"),
-      evidence: String(item.evidence ?? item.detail ?? "").trim(),
-      suggestion: String(item.suggestion ?? "").trim(),
-    }))
-    .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
-    .map((item, index) => ({ ...item, index: index + 1 }));
-}
-
-export function countBySeverity(findings = []) {
-  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
-  for (const item of findings) counts[normalizeSeverity(item.severity)] += 1;
-  return counts;
-}
-
-/** Markdown 表格单元格转义。 */
-function mdCell(text) {
-  return String(text ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim() || "-";
-}
-
-export function buildMarkdown(meta) {
-  const lines = [
-    `# ${meta.title}`,
-    "",
-    `- 检测目标：${meta.target || "未提供"}`,
-    `- 生成时间：${meta.generatedAt}`,
-    `- 检测工具：vulnscan-agent`,
-    "",
-    "## 一、概述",
-    "",
-    meta.summary || "本次检测未提供概述。",
-    "",
-  ];
-
-  if (meta.findings.length > 0) {
-    lines.push(
-      "## 二、漏洞清单",
-      "",
-      "| 序号 | 严重性 | 漏洞名称 | 证据 | 修复建议 |",
-      "| --- | --- | --- | --- | --- |",
-    );
-    for (const item of meta.findings) {
-      lines.push(
-        `| ${item.index} | ${SEVERITY_LABEL[item.severity]} | ${mdCell(item.name)} | ${mdCell(
-          item.evidence,
-        )} | ${mdCell(item.suggestion)} |`,
-      );
-    }
-    lines.push("");
-  } else {
-    lines.push("## 二、漏洞清单", "", "本次检测未发现可利用漏洞。", "");
-  }
-
-  const counts = countBySeverity(meta.findings);
-  const countText = SEVERITY_ORDER.filter((key) => counts[key]).map((key) => `${SEVERITY_LABEL[key]} ${counts[key]} 项`);
-  lines.push("## 三、结论", "");
-  lines.push(
-    meta.findings.length > 0
-      ? `共发现 ${meta.findings.length} 个问题（${countText.join("、")}）。建议按严重性从高到低修复，优先处理可导致数据泄露或权限失控的问题。`
-      : "未发现问题，但自动化扫描覆盖有限，建议结合人工测试。",
-  );
-  lines.push("");
-
-  for (const section of meta.sections) {
-    lines.push(`## ${section.heading}`, "", section.body, "");
-  }
-  return lines.join("\n");
-}
-
-/** 纯文本报告：无任何标记符号，记事本直接可读。 */
-export function buildText(meta) {
-  const rule = "=".repeat(60);
-  const thin = "-".repeat(60);
-  const lines = [
-    rule,
-    ` ${meta.title}`,
-    rule,
-    `检测目标：${meta.target || "未提供"}`,
-    `生成时间：${meta.generatedAt}`,
-    `检测工具：vulnscan-agent`,
-    "",
-    "一、概述",
-    thin,
-    meta.summary || "本次检测未提供概述。",
-    "",
-    "二、漏洞清单",
-    thin,
-  ];
-
-  if (meta.findings.length === 0) {
-    lines.push("本次检测未发现可利用漏洞。", "");
-  } else {
-    for (const item of meta.findings) {
-      lines.push(`[${item.index}] ${SEVERITY_LABEL[item.severity]} | ${item.name}`);
-      if (item.evidence) lines.push(`    证据：${item.evidence}`);
-      lines.push(`    修复建议：${item.suggestion || "无"}`);
-      lines.push("");
-    }
-  }
-
-  lines.push("三、结论", thin);
-  const counts = countBySeverity(meta.findings);
-  const countText = SEVERITY_ORDER.filter((key) => counts[key]).map((key) => `${SEVERITY_LABEL[key]} ${counts[key]} 项`);
-  lines.push(
-    meta.findings.length > 0
-      ? `共发现 ${meta.findings.length} 个问题（${countText.join("、")}），建议按严重性从高到低修复。`
-      : "未发现问题，但自动化扫描覆盖有限，建议结合人工测试。",
-  );
-  lines.push("");
-
-  for (const section of meta.sections) {
-    lines.push(section.heading, thin, section.body, "");
-  }
-  return lines.join("\n");
-}
-
-function escapeHtml(text) {
-  return String(text ?? "")
+/** 统一 HTML 转义，防止报告在阅读器中被注入标签。 */
+export function escapeHtml(value) {
+  return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-export function buildHtml(meta) {
-  const rows = meta.findings
-    .map(
-      (item) => `
-      <tr>
-        <td>${item.index}</td>
-        <td><span class="badge" style="background:${SEVERITY_COLOR[item.severity]}">${SEVERITY_LABEL[item.severity]}</span></td>
-        <td>${escapeHtml(item.name)}</td>
-        <td>${escapeHtml(item.evidence) || "-"}</td>
-        <td>${escapeHtml(item.suggestion) || "-"}</td>
-      </tr>`,
-    )
-    .join("");
+function cell(value) {
+  return escapeHtml(String(value ?? "")).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
 
-  const extra = meta.sections
-    .map((section) => `<section><h2>${escapeHtml(section.heading)}</h2><p>${escapeHtml(section.body)}</p></section>`)
-    .join("\n");
+/** 解析报告名并限制在报告目录内；非法路径抛出 ValidationError（400）。 */
+export function resolveReportPath(reportDir, name) {
+  if (typeof name !== "string" || !name.trim()) throw new ValidationError("报告名为空");
+  let decoded = name;
+  try { decoded = decodeURIComponent(name); } catch { throw new ValidationError("报告名编码非法"); }
+  if (decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0") || decoded === "." || decoded === "..") {
+    throw new ValidationError("非法报告名");
+  }
+  const root = path.resolve(reportDir);
+  const target = path.resolve(root, decoded);
+  if (target !== root && !target.startsWith(root + path.sep)) throw new ValidationError("禁止访问目录外路径");
+  return target;
+}
 
-  const findingsTable =
-    meta.findings.length > 0
-      ? `<table><thead><tr><th>序号</th><th>严重性</th><th>漏洞名称</th><th>证据</th><th>修复建议</th></tr></thead><tbody>${rows}</tbody></table>`
-      : `<p class="muted">本次检测未发现可利用漏洞。</p>`;
+function safeFilename(title, format) {
+  const stem = String(title || "vulnscan-report")
+    .replace(/[\\/:*?"<>|\s]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60) || "vulnscan-report";
+  const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  return `${stem}-${ts}.${format}`;
+}
 
+function renderMarkdown(title, target, summary, findings, sections) {
+  const lines = [
+    `# ${escapeHtml(title)}`, "",
+    `- 扫描目标：${escapeHtml(target)}`,
+    `- 生成时间：${new Date().toISOString()}`,
+    `- 概述：${escapeHtml(summary)}`,
+    `- 问题总数：${findings.length}`, "",
+    "## 漏洞清单（按严重性排序）", "",
+    "| 序号 | 严重性 | 漏洞名称 | 证据 | 修复建议 |",
+    "| --- | --- | --- | --- | --- |",
+  ];
+  if (findings.length === 0) {
+    lines.push("| — | — | 未发现问题 | — | — |");
+  } else {
+    for (const f of findings) {
+      lines.push(`| ${f.index} | ${cell(SEVERITY_LABEL[f.severity] || f.severity)} | ${cell(f.title)} | ${cell(f.evidence || f.detail)} | ${cell(f.suggestion)} |`);
+    }
+  }
+  lines.push("", "## 结论", "");
+  lines.push(findings.length === 0
+    ? "本次自动化探测未发现明显问题；建议结合业务上下文进行人工复核。"
+    : `共检出 ${findings.length} 项问题，请按严重性从高到低修复后重新扫描验证。`);
+  for (const s of sections ?? []) {
+    lines.push("", `## ${escapeHtml(s.heading ?? "附加章节")}`, "", escapeHtml(s.body ?? ""));
+  }
+  return lines.join("\n") + "\n";
+}
+
+function renderText(title, target, summary, findings, sections) {
+  const lines = [
+    title, "=".repeat(Math.max(10, title.length)),
+    `扫描目标: ${target}`,
+    `生成时间: ${new Date().toISOString()}`,
+    `概述: ${summary}`,
+    `问题总数: ${findings.length}`, "",
+    "漏洞清单:", "",
+  ];
+  for (const f of findings) {
+    lines.push(`[${SEVERITY_LABEL[f.severity] || f.severity}] ${f.title}`);
+    if (f.detail) lines.push(`  详情: ${f.detail}`);
+    if (f.evidence) lines.push(`  证据: ${f.evidence}`);
+    lines.push(`  建议: ${f.suggestion}`);
+  }
+  if (findings.length === 0) lines.push("未发现问题");
+  for (const s of sections ?? []) {
+    lines.push("", `## ${s.heading ?? "附加章节"}`, String(s.body ?? ""));
+  }
+  return lines.join("\n") + "\n";
+}
+
+function renderHtml(title, target, summary, findings, sections) {
+  const rows = findings.length === 0
+    ? `<tr><td colspan="5">未发现问题</td></tr>`
+    : findings.map((f) => `<tr>
+      <td>${f.index}</td>
+      <td style="color:${SEVERITY_COLOR[f.severity] || SEVERITY_COLOR.info};font-weight:600">${escapeHtml(SEVERITY_LABEL[f.severity] || f.severity)}</td>
+      <td>${escapeHtml(f.title)}<div class="detail">${escapeHtml(f.detail)}</div></td>
+      <td><code>${escapeHtml(f.evidence || "—")}</code></td>
+      <td>${escapeHtml(f.suggestion)}</td>
+    </tr>`).join("\n");
+  const extra = (sections ?? []).map((s) =>
+    `<h2>${escapeHtml(s.heading ?? "附加章节")}</h2><pre>${escapeHtml(s.body ?? "")}</pre>`).join("\n");
   return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(meta.title)}</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <style>
-  :root { --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --bg:#ffffff; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:#f3f4f6; color:var(--ink); font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; line-height:1.7; }
-  .page { max-width:960px; margin:32px auto; background:var(--bg); border:1px solid var(--line); border-radius:12px; padding:40px 48px; }
-  h1 { font-size:28px; margin:0 0 8px; }
-  h2 { font-size:20px; margin:32px 0 12px; padding-bottom:8px; border-bottom:2px solid var(--line); }
-  .meta { color:var(--muted); font-size:14px; margin-bottom:24px; }
-  .meta span { margin-right:20px; }
-  table { width:100%; border-collapse:collapse; font-size:14px; }
-  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
-  th { background:#f9fafb; font-weight:600; }
-  .badge { color:#fff; border-radius:999px; padding:2px 10px; font-size:12px; white-space:nowrap; }
-  .muted { color:var(--muted); }
-  footer { margin-top:40px; color:var(--muted); font-size:12px; text-align:center; }
-</style>
-</head>
-<body>
-<div class="page">
-  <h1>${escapeHtml(meta.title)}</h1>
-  <div class="meta">
-    <span>检测目标：${escapeHtml(meta.target) || "未提供"}</span>
-    <span>生成时间：${escapeHtml(meta.generatedAt)}</span>
-    <span>工具：vulnscan-agent</span>
-  </div>
-  <h2>一、概述</h2>
-  <p>${escapeHtml(meta.summary) || "本次检测未提供概述。"}</p>
-  <h2>二、漏洞清单</h2>
-  ${findingsTable}
-  <h2>三、结论</h2>
-  <p>${meta.findings.length > 0 ? `共发现 ${meta.findings.length} 个问题，建议按严重性从高到低修复。` : "未发现问题，但自动化扫描覆盖有限，建议结合人工测试。"}</p>
-  ${extra}
-  <footer>由 vulnscan-agent 自动生成</footer>
-</div>
-</body>
-</html>`;
+body{background:#060a13;color:#e6edf7;font-family:system-ui,sans-serif;margin:0;padding:32px}
+main{max-width:1100px;margin:auto}h1{color:#22d3ee}h2{color:#93a3b8;border-bottom:1px solid #263041;padding-bottom:6px}
+table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #263041;padding:10px;vertical-align:top;text-align:left}
+th{background:#0d1628}code{color:#a3e635;word-break:break-all}.detail{color:#93a3b8;font-size:12px;margin-top:4px}
+</style></head><body><main>
+<h1>${escapeHtml(title)}</h1>
+<p>扫描目标：<code>${escapeHtml(target)}</code> · 生成时间：${escapeHtml(new Date().toISOString())}</p>
+<p>概述：${escapeHtml(summary)} · 问题总数：${findings.length}</p>
+<h2>漏洞清单</h2><table><thead><tr><th>序号</th><th>严重性</th><th>漏洞名称</th><th>证据</th><th>修复建议</th></tr></thead>
+<tbody>${rows}</tbody></table>
+<h2>结论</h2><p>${findings.length === 0 ? "本次自动化探测未发现明显问题；建议结合业务上下文进行人工复核。" : `共检出 ${findings.length} 项问题，请按严重性从高到低修复后重新扫描验证。`}</p>
+${extra}</main></body></html>\n`;
 }
 
-async function ensureDir(dir) {
-  await mkdir(dir, { recursive: true });
-}
-
-/** 生成报告，返回文件信息。 */
 export async function createReport(args = {}, reportDir) {
-  if (!reportDir) throw new Error("缺少报告目录配置");
   const title = String(args.title ?? "").trim();
-  if (!title) throw new Error("缺少参数 title");
-  const requested = String(args.format ?? "md").toLowerCase();
-  const format = requested === "html" ? "html" : requested === "txt" ? "txt" : "md";
-  const generatedAt = new Date().toLocaleString("zh-CN", { hour12: false });
-
-  const meta = {
-    title,
-    target: String(args.target ?? "").trim(),
-    generatedAt,
-    summary: String(args.summary ?? "").trim(),
-    findings: normalizeFindings(args.findings),
-    sections: (args.sections ?? [])
-      .filter((section) => section && section.heading)
-      .map((section) => ({ heading: String(section.heading), body: String(section.body ?? "").trim() })),
-  };
-
-  await ensureDir(reportDir);
-  const fileName = args.filename
-    ? path.basename(String(args.filename))
-    : `${slugify(title)}-${timestamp()}.${format}`;
-  const filePath = resolveReportPath(reportDir, fileName);
-  const content = format === "html" ? buildHtml(meta) : format === "txt" ? buildText(meta) : buildMarkdown(meta);
+  if (!title) throw new ValidationError("缺少报告标题");
+  const format = ["md", "txt", "html"].includes(args.format) ? args.format : "md";
+  const target = String(args.target ?? "");
+  const summary = String(args.summary ?? "由 vulnscan-agent 自动生成");
+  const findings = enrichFindings(Array.isArray(args.findings) ? args.findings : [])
+    .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
+    .map((f, i) => ({ ...f, index: i + 1 }));
+  const content = format === "html" ? renderHtml(title, target, summary, findings, args.sections)
+    : format === "txt" ? renderText(title, target, summary, findings, args.sections)
+    : renderMarkdown(title, target, summary, findings, args.sections);
+  const root = path.resolve(reportDir);
+  await mkdir(root, { recursive: true });
+  const name = args.filename ? path.basename(String(args.filename)) : safeFilename(title, format);
+  const filePath = resolveReportPath(root, name);
   await writeFile(filePath, content, "utf8");
-
-  return {
-    path: filePath,
-    fileName,
-    format,
-    title,
-    findings: meta.findings.length,
-    size: Buffer.byteLength(content, "utf8"),
-    message: `报告已生成：${filePath}`,
-  };
+  return { ok: true, name, file: name, format, size: Buffer.byteLength(content), path: filePath, summary };
 }
 
-/** 向已有 Markdown 报告追加章节。 */
 export async function appendSection(args = {}, reportDir) {
-  const file = String(args.file ?? "").trim();
-  if (!file) throw new Error("缺少参数 file");
-  if (!file.toLowerCase().endsWith(".md")) throw new Error("append_section 只支持 Markdown 文件");
-  const heading = String(args.heading ?? "").trim();
-  if (!heading) throw new Error("缺少参数 heading");
-  const body = String(args.body ?? "").trim();
-
+  const file = args.file;
+  if (!file) throw new ValidationError("缺少参数 file");
+  if (!args.heading) throw new ValidationError("缺少参数 heading");
   const filePath = resolveReportPath(reportDir, file);
-  const chunk = `\n## ${heading}\n\n${body}\n`;
-  await appendFile(filePath, chunk, "utf8");
-  return { path: filePath, appended: chunk.length };
+  let content;
+  try {
+    content = await readFile(filePath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") throw new ValidationError("目标报告不存在，append_section 不会自动新建文件");
+    throw error;
+  }
+  const addition = `\n## ${escapeHtml(String(args.heading))}\n\n${escapeHtml(String(args.body ?? ""))}\n`;
+  const updated = content.trimEnd() + "\n" + addition;
+  await writeFile(filePath, updated, "utf8");
+  return { ok: true, name: path.basename(filePath), size: Buffer.byteLength(updated) };
 }
 
-/** 列出报告目录中的文件，按修改时间倒序。 */
-export async function listReports(reportDir, limit = 30) {
-  await ensureDir(reportDir);
-  const entries = await readdir(reportDir, { withFileTypes: true });
+export async function listReports(reportDir, limit = 50) {
+  const root = path.resolve(reportDir);
+  await mkdir(root, { recursive: true });
+  const entries = await readdir(root, { withFileTypes: true });
   const files = [];
   for (const entry of entries) {
     if (!entry.isFile()) continue;
-    const full = path.join(reportDir, entry.name);
-    const info = await stat(full);
-    files.push({ name: entry.name, size: info.size, modified: info.mtime.toISOString() });
+    const info = await stat(path.join(root, entry.name));
+    files.push({ name: entry.name, size: info.size, mtime: info.mtime.toISOString() });
   }
-  files.sort((a, b) => b.modified.localeCompare(a.modified));
-  return { directory: reportDir, count: files.length, files: files.slice(0, limit) };
+  files.sort((a, b) => b.mtime.localeCompare(a.mtime));
+  return { reports: files.slice(0, limit), count: files.length, reportDir: root };
 }
 
-/** 读取报告内容（最多 20000 字符）。 */
-export async function readReport(file, reportDir) {
-  const name = String(file ?? "").trim();
-  if (!name) throw new Error("缺少参数 file");
+export async function readReport(name, reportDir) {
   const filePath = resolveReportPath(reportDir, name);
-  const content = await readFile(filePath, "utf8");
-  return { path: filePath, content: content.slice(0, 20000), truncated: content.length > 20000 };
+  return readFile(filePath, "utf8");
 }

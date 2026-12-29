@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "vulnscan": {
+      "command": "node",
+      "args": ["mcp/vulnscan.mjs"],
+      "exposure": "direct",
+      "description": "Web 漏洞扫描：安全响应头、敏感路径、SQL 注入、反射型 XSS",
+      "timeout": 120
+    },
+    "report": {
+      "command": "node",
+      "args": ["mcp/report.mjs"],
+      "exposure": "direct",
+      "description": "报告编写：生成 Markdown / 纯文本 / HTML 报告",
+      "env": { "PI_REPORT_DIR": "reports" },
+      "timeout": 120
+    }
+  }
+}
